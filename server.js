@@ -11,6 +11,8 @@ app.post('/api/proxy', async (req, res) => {
 
   try {
     const body = req.body;
+    body.model = process.env.CLAUDE_MODEL || 'claude-sonnet-5-5';
+    body.max_tokens = Math.min(body.max_tokens || 4000, 4000);
 
     // Compress images max 400KB each
     if (body.messages) {

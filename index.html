@@ -783,8 +783,14 @@
   <div class="header-meta">
     <div id="lppCount">LPP Items: 0</div>
     <div id="sessionDate"></div>
+    <div id="modelInUse" style="font-size:10px;opacity:.7"></div>
   </div>
 </header>
+
+<div class="no-print" style="background:#3a2f12;border-bottom:1px solid #e3a820;color:#f0d68a;font-size:12px;padding:8px 20px;text-align:center;line-height:1.5;">
+  <b>Demo only.</b> Please upload dummy documents only, never real or official files.
+  Uploads are read by an AI model (Claude, Anthropic, USA). Results are advisory and can be wrong: a person must check them and makes every decision.
+</div>
 
 <div class="container">
 
@@ -1565,7 +1571,7 @@ async function runSingleCheck() {
     const messages = [{
       role: 'user',
       content: [
-        ...imageData.map(d => ({type:'image', source:{type:'base64', media_type: d.type, data: d.data}})),
+        ...imageData.map(toContentBlock),
         {type:'text', text: prompt}
       ]
     }];
@@ -1574,7 +1580,6 @@ async function runSingleCheck() {
       method: 'POST',
       headers: {'Content-Type':'application/json'},
       body: JSON.stringify({
-        model: 'claude-sonnet-4-5',
         max_tokens: 4000,
         messages
       })
@@ -1585,12 +1590,14 @@ async function runSingleCheck() {
     const text = data.content?.map(c => c.text || '').join('') || '';
     hideAnalyzing();
 
-    let result;
+    let result, parsed = true;
     try {
       result = extractJSON(text);
     } catch {
+      parsed = false;
       result = buildFallbackResult(currentDocType, text);
     }
+    result = finalizeResult(result, { parsed, stopReason: data.stop_reason });
 
     analysisResults.unshift({type: 'single', docType: currentDocType, result, timestamp: new Date()});
     renderResults();
@@ -1648,12 +1655,7 @@ async function runChainCheck() {
     const imageBlocks = [];
     for (const file of chainAllFiles) {
       const b64 = await fileToBase64(file);
-      // Anthropic only accepts image/* types for vision — convert PDF indicator to jpeg
-      const mediaType = b64.type.startsWith('image/') ? b64.type : 'image/jpeg';
-      imageBlocks.push({
-        type: 'image',
-        source: { type: 'base64', media_type: mediaType, data: b64.data }
-      });
+      imageBlocks.push(toContentBlock(b64));
     }
 
     const notes = document.getElementById('chain_notes').value.trim();
@@ -1701,11 +1703,11 @@ OUTPUT: Return ONLY a raw JSON object. No text before or after. No markdown. No 
 
 {"overallStatus":"WARN","score":68,"summary":"1 challan analysed. Quantities and delivery details checked. No PO or invoice provided for cross-validation.","stagesAnalysed":["Delivery Challan"],"chainConsistency":"SINGLE DOCUMENT — no cross-chain check possible","rateVariance":null,"quantityVariance":null,"finalInvoiceTotal":null,"lppVariance":null,"checks":[{"stage":"challan","category":"Document Type","title":"Document Identified","status":"INFO","detail":"Delivery challan identified. No GST present — correct for a challan/kaccha bill."},{"stage":"challan","category":"Completeness","title":"Mandatory Fields","status":"PASS","detail":"Challan number, date, vendor name, delivery address, item descriptions and quantities present."}],"criticalFlags":[],"actionRequired":["Upload GST invoice for tax compliance check","Upload PO to verify quantities against order"],"indiaLawRef":"CGST Act 2017 — challan is delivery proof only, not a tax document"}
 
-Fill every field with actual findings from the documents you see. If only one document is uploaded, only check that document.`;
+Fill every field with actual findings from the documents you see. If only one document is uploaded, only check that document.
+${commonRules()}`;
 
 
     const payload = {
-      model: 'claude-sonnet-4-5',
       max_tokens: 4000,
       messages: [{
         role: 'user',
@@ -1737,14 +1739,15 @@ Fill every field with actual findings from the documents you see. If only one do
 
     hideAnalyzing();
 
-    let result;
+    let result, parsed = true;
     try {
       result = extractJSON(rawText);
     } catch(parseErr) {
+      parsed = false;
       showDebug(`JSON PARSE FAILED.\nRaw text (first 1000 chars):\n${rawText.substring(0,1000)}\n\nError: ${parseErr.message}`);
-      // Still show as fallback — don't block the user
       result = buildFallbackResult('chain', rawText);
     }
+    result = finalizeResult(result, { parsed, stopReason: data.stop_reason });
 
     analysisResults.unshift({ type: 'chain', result, timestamp: new Date(), fileCount: chainAllFiles.length });
     renderResults();
@@ -1773,6 +1776,76 @@ function updateChainStatus() {}
 // ============================================================
 // JSON EXTRACTOR — handles markdown fences, leading text, truncation
 // ============================================================
+
+// ============================================================
+// VERDICT RULES (added Dec 2026 after testing)
+// The overall verdict is worked out from the individual findings,
+// never taken from the AI's own summary. PASS is only possible when
+// the report is complete and no finding is FAIL or WARN. If the reply
+// is cut off or cannot be read, the verdict is NOT CHECKED.
+// ============================================================
+function commonRules() {
+  const today = new Date().toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
+  return `
+TODAY'S DATE: ${today}. Judge every date against this; do not call a date before today a future date.
+CONSISTENCY RULE: every problem you mention in "summary" or "criticalFlags" MUST also appear in "checks" as a separate item with status FAIL or WARN. Never mark a check PASS if it relates to a problem you report anywhere else.
+BREVITY: keep each "detail" under 40 words and give at most 15 checks, so the reply is complete.
+LAW REFERENCES: cite only sections you are sure of; say "verify" if unsure.`;
+}
+
+function toContentBlock(f) {
+  if (f.type === 'application/pdf') {
+    return { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: f.data } };
+  }
+  return { type: 'image', source: { type: 'base64', media_type: f.type && f.type.startsWith('image/') ? f.type : 'image/jpeg', data: f.data } };
+}
+
+function finalizeResult(r, meta) {
+  r = r || {};
+  const aiStatus = r.overallStatus;
+  r.checks = Array.isArray(r.checks) ? r.checks.filter(c => c && c.status) : [];
+  const flags = Array.isArray(r.criticalFlags) ? r.criticalFlags.filter(Boolean) : [];
+  let fails = r.checks.filter(c => c.status === 'FAIL').length;
+
+  // Critical flags with no matching FAIL finding become FAIL findings
+  if (flags.length && fails === 0) {
+    flags.forEach(f => r.checks.push({ stage: 'flag', category: 'Critical flag', title: 'Critical flag', status: 'FAIL', detail: f }));
+    fails = flags.length;
+  }
+  const warns = r.checks.filter(c => c.status === 'WARN').length;
+  const verdictChecks = r.checks.filter(c => ['PASS', 'FAIL', 'WARN'].includes(c.status)).length;
+
+  let reason = null;
+  if (meta.parsed === false || r._partial) reason = 'The AI reply could not be read completely.';
+  else if (meta.stopReason === 'max_tokens') reason = 'The AI reply was cut off before it finished.';
+  else if (verdictChecks === 0) reason = 'The AI returned no individual findings.';
+
+  if (reason) {
+    r.overallStatus = 'NOT CHECKED';
+    r.score = null;
+    r.checks.unshift({ category: 'Verdict', title: 'Not checked', status: 'FAIL',
+      detail: reason + ' Do not rely on this result. Run the check again, and check the documents by hand if it repeats.' });
+  } else if (fails) {
+    r.overallStatus = 'FAIL';
+  } else if (warns) {
+    r.overallStatus = 'WARN';
+  } else if (aiStatus === 'FAIL' || aiStatus === 'WARN') {
+    // AI's summary reports problems that are not listed as findings: never show PASS
+    r.overallStatus = 'WARN';
+    r.checks.unshift({ category: 'Verdict', title: 'Summary and findings disagree', status: 'WARN',
+      detail: 'The AI summary reports problems that are not listed as individual findings. Read the summary and review by hand.' });
+  } else {
+    r.overallStatus = 'PASS';
+  }
+  r._aiStatus = aiStatus;
+  return r;
+}
+
+fetch('/api/version').then(r => r.json()).then(v => {
+  const el = document.getElementById('modelInUse');
+  if (el && v.model) el.textContent = 'AI model: ' + v.model;
+}).catch(() => {});
+
 function extractJSON(raw) {
   if (!raw) throw new Error('Empty response');
 
@@ -1809,7 +1882,7 @@ function extractJSON(raw) {
     }
     if (brackets > 0) fragment += ']'.repeat(brackets);
     if (braces > 0) fragment += '}'.repeat(braces);
-    try { return JSON.parse(fragment); } catch(_) {}
+    try { const r = JSON.parse(fragment); r._partial = true; return r; } catch(_) {}
   }
 
   // 5. Last resort — try to extract key fields from text and build result
@@ -1836,6 +1909,7 @@ function extractJSON(raw) {
     }
 
     return {
+      _partial: true,
       overallStatus: statusMatch ? statusMatch[1] : 'WARN',
       score: scoreMatch ? parseInt(scoreMatch[1]) : 60,
       summary: summaryMatch ? summaryMatch[1] : 'Analysis completed — partial results extracted.',
@@ -1886,7 +1960,8 @@ IMPORTANT: When you find an HSN code in the document, look it up in the rate tab
 OUTPUT THIS EXACT JSON STRUCTURE (replace placeholder values with actual findings):
 {"docType":"${docType}","overallStatus":"PASS","score":85,"summary":"Brief 2-line summary of findings","vendorName":"vendor name from doc or null","invoiceNumber":"doc number or null","invoiceDate":"date or null","totalAmount":"total or null","gstAmount":"GST amount or null","taxableValue":"taxable value or null","gstRate":"GST % or null","gstin":"GSTIN or null","hsnCode":"HSN/SAC or null","checks":[{"category":"GST Compliance","title":"GSTIN Format","status":"PASS","detail":"GSTIN 27AABCS1234F1Z5 is valid 15-digit format for Maharashtra"},{"category":"Arithmetic","title":"Tax Calculation","status":"FAIL","detail":"GST calculated at 28% but correct rate for HSN 8708 is 18%"}],"lppComparison":"comparison text or null","actionRequired":["Action 1","Action 2"],"indiaLawRef":"CGST Act 2017, Rule 46"}
 
-Provide 6-12 check items covering all applicable categories. Use actual values from the document in detail fields.`;
+Provide 6-12 check items covering all applicable categories. Use actual values from the document in detail fields.
+${commonRules()}`;
 }
 
 function buildChainCheckPrompt(stageMap, notes, lpp) {
@@ -1946,7 +2021,7 @@ function renderResults() {
 
 function renderSingleResult(ar, idx) {
   const r = ar.result;
-  const statusColor = {'PASS':'var(--green)','WARN':'var(--amber)','FAIL':'var(--red)'}[r.overallStatus] || 'var(--text2)';
+  const statusColor = {'PASS':'var(--green)','WARN':'var(--amber)','FAIL':'var(--red)','NOT CHECKED':'var(--red)'}[r.overallStatus] || 'var(--text2)';
   const scoreClass = r.score >= 75 ? 'score-pass' : r.score >= 50 ? 'score-warn' : 'score-fail';
 
   // Extracted doc details
@@ -1966,7 +2041,7 @@ function renderSingleResult(ar, idx) {
   const failCount = checks.filter(c=>c.status==='FAIL').length;
   const warnCount = checks.filter(c=>c.status==='WARN').length;
 
-  const statusIcon = {'PASS':'✅','WARN':'⚠️','FAIL':'❌'};
+  const statusIcon = {'PASS':'✅','WARN':'⚠️','FAIL':'❌','NOT CHECKED':'⛔'};
   const badgeClass = {'PASS':'badge-pass','WARN':'badge-warn','FAIL':'badge-fail','INFO':'badge-info','NA':'badge-na'};
 
   return `
@@ -1978,11 +2053,12 @@ function renderSingleResult(ar, idx) {
           ${ar.type === 'chain' ? '🔗 Full Chain Analysis' : '🔍 ' + (ar.docType||'').toUpperCase() + ' Check'}
           &nbsp;<span style="font-size:11px;color:var(--text3);font-family:var(--mono)">${ar.timestamp.toLocaleTimeString('en-IN')}</span>
         </div>
+        <div style="margin-top:6px;font-size:13px;font-weight:700;color:${statusColor}">Verdict: ${r.overallStatus}</div>
         <div style="margin-top:6px;font-size:12px;color:var(--text2)">${r.summary || ''}</div>
       </div>
       <div style="text-align:right;">
-        <div class="result-score ${scoreClass}">${r.score || '—'}</div>
-        <div style="font-size:10px;color:var(--text3)">/ 100</div>
+        <div class="result-score ${scoreClass}">${r.score ?? '—'}</div>
+        <div style="font-size:10px;color:var(--text3)">/ 100 (indicative)</div>
       </div>
     </div>
 
@@ -2055,8 +2131,12 @@ function renderSingleResult(ar, idx) {
 
       ${r.indiaLawRef ? `
       <div style="margin-top:12px;font-size:11px;color:var(--text3);font-family:var(--mono);padding:8px 12px;background:var(--surface2);border-radius:4px;">
-        📖 Law Reference: ${r.indiaLawRef}
+        📖 Law Reference (AI-generated, verify before use): ${r.indiaLawRef}
       </div>` : ''}
+
+      <div style="margin-top:10px;font-size:11px;color:var(--text3);">
+        Advisory only. A person must review these findings and makes every decision.
+      </div>
 
     </div>
   </div>`;
@@ -2073,6 +2153,7 @@ function buildFallbackResult(type, rawText) {
     .trim().substring(0, 600);
 
   return {
+    _partial: true,
     docType: type,
     overallStatus: 'WARN',
     score: 50,

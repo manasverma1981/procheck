@@ -1,0 +1,20 @@
+name: Daily PROC CHECK self-test
+
+# Runs every morning at 08:00 IST against the live site.
+# If the AI model is retired, the reply cannot be read, or the planted
+# GST error is missed, this job fails and GitHub emails the repository owner.
+on:
+  schedule:
+    - cron: '30 2 * * *'
+  workflow_dispatch:
+
+jobs:
+  selftest:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Run self-test against the live site
+        run: |
+          code=$(curl -s -o out.json -w '%{http_code}' --max-time 180 \
+            "https://procheck-9ywm.onrender.com/api/selftest?key=${{ secrets.SELFTEST_KEY }}")
+          echo "HTTP $code"; cat out.json; echo
+          test "$code" = "200"
